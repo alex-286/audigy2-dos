@@ -1,0 +1,25 @@
+/**
+ * Types and macros that all parts of A2CONF use.
+ *
+ * @copyright Copyright (c) 2026 Alexander Schmidt
+ *            SPDX-License-Identifier: MIT
+ * @file      common.h
+ */
+
+#ifndef COMMON_H
+#define COMMON_H
+
+/* Unsigned integers with a fixed size. In a 16 bit program, int has 16 bits. */
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned long  u32;
+
+/**
+ * Number of elements in an array. Doesn't work with pointers, and so not with
+ * array parameters of a function either.
+ *
+ * @param [in] array  the array
+ */
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
+
+#endif

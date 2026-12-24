@@ -1,0 +1,6 @@
+# Third-party code and the patched AUDIGY12 (not ours to publish)
+excluded/
+
+# Build output
+build/
+__pycache__/

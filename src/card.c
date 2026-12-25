@@ -16,7 +16,16 @@
 #include "common.h"
 #include <i86.h>
 
-/* --- 16 and 32 bit port access -------------------------------------------- */
+/* --- 8, 16 and 32 bit port access ----------------------------------------- */
+
+/**
+ * Writes an 8 bit I/O port.
+ *
+ * @param [in] port   the port address
+ * @param [in] value  the new value
+ */
+extern void out8(u16 port, u8 value);
+#pragma aux out8 = "out dx,al" parm [dx] [al] modify exact [];
 
 /**
  * Reads a 16 bit I/O port.
@@ -67,11 +76,19 @@ extern void out32(u16 port, u32 value);
     "out dx,eax"    \
     parm [dx] [cx ax] modify exact [ax cx];
 
-/* --- Registers (sections 2 to 4) ------------------------------------------ */
+/* --- Registers (sections 2 to 4 and 9) ------------------------------------ */
 
 #define INDEX_CHIP      0x00
 #define INDEX_P16V      0x20
 #define DATA_OFFSET     4       /* the data port follows its index port */
+
+#define AC97_DATA       0x1C    /* 16 bits */
+#define AC97_INDEX      0x1E    /* 8 bits */
+#define AC97_SAMPLES    3       /* how long to wait after a write */
+
+#define CLOCK           0x10    /* 32 bits, counts samples */
+#define CLOCK_SHIFT     6       /* the bits below aren't part of the sample count */
+#define CLOCK_TRIES     16384   /* gives up if the clock stands still */
 
 /** I/O base address of the card in use, set by card_find(). */
 static u16 io_base;
@@ -113,6 +130,72 @@ static void indexed_write(u16 index_port, u16 reg, u32 value)
     _enable();
 }
 
+/**
+ * Waits, using the sample clock of the card. Gives up if the clock stands still.
+ *
+ * @param [in] samples  how long to wait, 48 samples are one millisecond
+ */
+static void wait_samples(int samples)
+{
+    u32 last = in32(io_base + CLOCK) >> CLOCK_SHIFT;
+    u32 now;
+    u16 tries;
+
+    while (samples-- > 0)
+    {
+        for (tries = 0; tries < CLOCK_TRIES; tries++)
+        {
+            now = in32(io_base + CLOCK) >> CLOCK_SHIFT;
+            if (now != last)
+            {
+                break;
+            }
+        }
+        if (tries == CLOCK_TRIES)
+        {
+            return;
+        }
+        last = now;
+    }
+}
+
+/**
+ * Reads a register of the AC97 codec. Interrupts are off meanwhile, for the
+ * same reason as in indexed_read().
+ *
+ * @param [in] reg  the register number
+ * @return the value of the register
+ */
+static u16 ac97_read(u16 reg)
+{
+    u16 value;
+
+    _disable();
+    out8(io_base + AC97_INDEX, (u8)reg);
+    value = in16(io_base + AC97_DATA);
+    _enable();
+    return value;
+}
+
+/**
+ * Writes a register of the AC97 codec. Interrupts are off meanwhile, for the
+ * same reason as in indexed_read().
+ *
+ * The connection to the codec transfers one register per sample, so this waits
+ * until the value has arrived.
+ *
+ * @param [in] reg    the register number
+ * @param [in] value  the new value of the register
+ */
+static void ac97_write(u16 reg, u16 value)
+{
+    _disable();
+    out8(io_base + AC97_INDEX, (u8)reg);
+    out16(io_base + AC97_DATA, value);
+    _enable();
+    wait_samples(AC97_SAMPLES);
+}
+
 u32 reg_read(enum reg_kind kind, u16 reg)
 {
     switch (kind)
@@ -120,6 +203,7 @@ u32 reg_read(enum reg_kind kind, u16 reg)
         case PORT16: return in16(io_base + reg);
         case PORT32: return in32(io_base + reg);
         case CHIP:   return indexed_read(io_base + INDEX_CHIP, reg);
+        case AC97:   return ac97_read(reg);
         default:     return indexed_read(io_base + INDEX_P16V, reg);
     }
 }
@@ -131,6 +215,7 @@ void reg_write(enum reg_kind kind, u16 reg, u32 value)
         case PORT16: out16(io_base + reg, (u16)value);                break;
         case PORT32: out32(io_base + reg, value);                     break;
         case CHIP:   indexed_write(io_base + INDEX_CHIP, reg, value); break;
+        case AC97:   ac97_write(reg, (u16)value);                     break;
         default:     indexed_write(io_base + INDEX_P16V, reg, value); break;
     }
 }

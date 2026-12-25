@@ -31,13 +31,14 @@ enum card_result
     CARD_PORTS_OFF      /* the BIOS didn't enable the card's I/O ports */
 };
 
-/* The card has four kinds of registers (sections 2 to 4). */
+/* The card has five kinds of registers (sections 2 to 4 and 9). */
 enum reg_kind
 {
     PORT16,     /* I/O port, 16 bits */
     PORT32,     /* I/O port, 32 bits */
     CHIP,       /* main chip, through an index and a data port */
-    P16V        /* P16V chip, through its own index and data port */
+    P16V,       /* P16V chip, through its own index and data port */
+    AC97        /* AC97 codec, 16 bits, through its own index and data port */
 };
 
 /* I/O ports (section 2) */
@@ -60,16 +61,17 @@ enum card_result card_find(struct card *card);
  *
  * @param [in] kind  the kind of register
  * @param [in] reg   port offset for PORT16 and PORT32, otherwise the register number
- * @return the value, for PORT16 in the low 16 bits
+ * @return the value, for PORT16 and AC97 in the low 16 bits
  */
 u32 reg_read(enum reg_kind kind, u16 reg);
 
 /**
  * Writes a register of the card. card_find() must have returned CARD_OK before.
+ * With AC97, waits until the codec has received the value.
  *
  * @param [in] kind   the kind of register
  * @param [in] reg    port offset for PORT16 and PORT32, otherwise the register number
- * @param [in] value  the new value, for PORT16 only the low 16 bits are used
+ * @param [in] value  the new value, for PORT16 and AC97 only the low 16 bits are used
  */
 void reg_write(enum reg_kind kind, u16 reg, u32 value);
 

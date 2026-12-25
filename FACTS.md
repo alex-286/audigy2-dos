@@ -14,6 +14,8 @@ except in the DSP listing in section 8.
 | **L-main** | Linux kernel, `sound/pci/emu10k1/emu10k1_main.c` (start-up order, card list) |
 | **L-fx** | Linux kernel, `sound/pci/emu10k1/emufx.c` (DSP instruction format, S/PDIF bug) |
 | **L-mix** | Linux kernel, `sound/pci/emu10k1/emumixer.c` (analog/digital jack switch) |
+| **L-io** | Linux kernel, `sound/pci/emu10k1/io.c` (access to the AC97 codec, sample clock) |
+| **L-ac97** | Linux kernel, `include/sound/ac97/regs.h` and `sound/pci/ac97/ac97_codec.c` (codec registers, volume steps) |
 | **kX** | kX Audio Driver sources: `driver_hal.cpp`, `driver_p16v.cpp`, `driver_dsp.cpp`, `kxfxlib_da_epilog.cpp`, `8010x.h`, `p16v.h` |
 | **PCI** | PCI BIOS Specification 2.1 and PCI Local Bus Specification 2.x |
 | **BIOS** | IBM PC BIOS data area, documented in many places |
@@ -45,8 +47,11 @@ order of steps.
 |---|---|---|---|---|
 | 0x00 | 32 | PTR | index for DATA: register number in bits 16-27, channel in bits 0-5 | L-reg |
 | 0x04 | 32 | DATA | data of the register selected by PTR | L-reg |
+| 0x10 | 32 | WC | clock: counts samples in bits 6-25 | L-reg |
 | 0x14 | 32 | HCFG | hardware configuration, see below | L-reg |
 | 0x18 | 16 | GPIO | low byte = outputs, high byte = inputs. 16 bits only: 0x1A is the timer | L-reg |
+| 0x1C | 16 | AC97DATA | data of the codec register selected by AC97ADDRESS | L-reg, L-io |
+| 0x1E | 8 | AC97ADDRESS | number of the codec register | L-reg, L-io |
 | 0x20 | 32 | PTR2 | index for DATA2 (P16V registers), same layout as PTR | L-reg, kX |
 | 0x24 | 32 | DATA2 | data of the register selected by PTR2 | L-reg, kX |
 | 0x34 | 32 | HCFG2 | P16V configuration; bit 0 = P16V audio on | L-reg, kX |
@@ -170,6 +175,7 @@ Addresses used:
 | 0x004 / 0x005 | MIDI left / right. SBEINIT's program doesn't read them | L-uapi, Dump |
 | 0x00C | MIDI reverb. SBEINIT's program doesn't read it, so A2CONF doesn't either | L-uapi, Dump |
 | 0x042 / 0x043 | digital CD input left / right | L-uapi, Dump |
+| 0x04A / 0x04B | analog inputs left / right, see section 9 | L-uapi, L-fx |
 | 0x060 / 0x061 | S/PDIF front left / right | L-uapi, Dump, Test |
 | 0x064 / 0x065 | headphone (Audigy Drive) left / right | L-uapi |
 | 0x066 / 0x067 | digital rear left / right | L-uapi |
@@ -198,10 +204,16 @@ s ← s + k·c, then c ← c - k·s, where k = 2·sin(π·f/48000).
 - Starting values s = 0 and c = 0x10000000 give a peak of 1/8 of full scale (-18 dB).
 - A 20 second simulation in 32-bit integer math gave 440.0 Hz and a constant level.
 
+Volume (Math): a sound is multiplied by a gain with opcode 0x0 and A = 0. The gain is
+percent / 100 as a 31-bit fraction. At 100 percent there is no multiplication. The gain
+is applied before mixing, so a lower volume also prevents distortion from a sum that is
+too loud.
+
 ## 7. Order of the steps
 
 | # | Step | Reason | Source |
 |---|---|---|---|
+| 0 | Only with analog inputs: set up the AC97 codec | the inputs are ready when the DSP starts | |
 | 1 | Stop the DSP | the program must not run half-written | L-fx |
 | 2 | Set the GPRs in use to their starting values | | L-fx |
 | 3 | Write all 1024 instructions, low register first | no leftovers | L-reg, L-fx, Test |
@@ -243,8 +255,37 @@ slots hold the "do nothing" instruction.
 | 268: 0 508 0C0 042 509 | 269: 6 070 507 508 0C0 | 270: 6 060 507 508 0C0 |
 | 271: 6 062 0C0 0C0 0C0 | 272: 6 064 0C0 0C0 0C0 | 273: 6 066 0C0 0C0 0C0 |
 
-## 9. Not tested on hardware
+## 9. Analog inputs (AC97 codec)
 
+Line In and the analog CD connector go to the AC97 codec. It mixes them, and on Audigy 2
+cards its output goes through a separate converter (Philips 1361T) into the DSP at
+0x04A/0x04B (L-mix, L-main, L-fx). The DSP then adds them to the other sounds, so they are
+on the analog and the S/PDIF outputs.
+
+| Register | Name | Value to set | Meaning | Source |
+|---|---|---|---|---|
+| 0x26 | power-down | 0 | everything on. The low bits read back as status | L-ac97 |
+| 0x02 | master volume | 0 | 0 dB | L-mix |
+| 0x18 | PCM volume | 0x8808 | muted: sound from the DSP must not come back in | L-ac97 |
+| 0x10 | Line In volume | see below | | L-ac97 |
+| 0x12 | CD volume | see below | | L-ac97 |
+
+- Volume of 0x10 and 0x12: left in bits 8-12, right in bits 0-4, bit 15 = muted. 0 is
+  +12 dB, 8 is 0 dB, 31 is -34.5 dB, so one step is 1.5 dB (L-ac97).
+- A2CONF uses 0 dB for 100 percent and the step that comes nearest for other volumes. Below
+  about 2 percent, it is always -34.5 dB. 0 percent is muted.
+- The connection to the codec transfers one register per sample (AC'97 standard). A2CONF
+  waits 3 samples after each write and reads the volumes of Line In and CD back.
+- The converters of the digital inputs (HCFG bits 0x70, section 2) are always on.
+- The other inputs of the codec (microphone, AUX and so on) stay as they are.
+
+Without `/CD` and `/LINE`, A2CONF doesn't change the codec, and the DSP program doesn't
+read 0x04A/0x04B.
+
+## 10. Not tested on hardware
+
+- Volume, analog CD and Line In (section 9 and the volume in section 6). It isn't known how
+  loud Line In is compared to the game sound.
 - Audigy 2 cards other than the SB0350. They have the same chips according to L-main.
 - The +6 dB gain. It is the same calculation as in SBEINIT's program, but nobody has
   reported on how it sounds yet.

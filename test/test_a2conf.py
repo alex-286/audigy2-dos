@@ -52,6 +52,13 @@ class Card:
             op, r, a, x, y = (int(v, 16) for v in SBEINIT_DSP[i + 1:i + 6])
             self.chip[0x600 + 2 * slot] = x << 12 | y
             self.chip[0x601 + 2 * slot] = op << 24 | r << 12 | a
+        self.ac97 = {0x02: 0x8000, 0x0E: 0x8008, 0x10: 0x8808, 0x12: 0x8808,
+                     0x18: 0x8808, 0x26: 0x000F}
+        self.ac97_index = 0
+        self.ac97_dead = False
+        self.clock = 0          # counts 1/64 samples
+        self.clock_step = 7     # 0: the clock stands still
+        self.ac97_time = -1000  # clock at the last write to the codec
         self.writes = []    # every register write, in order
         self.started = []   # DSP contents at each start of the DSP
         self.stuck = {}     # registers that don't accept writes
@@ -61,19 +68,36 @@ class Card:
             return self.chip.get(self.ports[0x00] >> 16, 0)
         if offset == 0x24:
             return self.p16v.get(self.ports[0x20] >> 16, 0)
+        if offset == 0x10:
+            assert size == 4
+            self.clock += self.clock_step
+            return self.clock
+        if offset == 0x1C:
+            assert size == 2
+            assert self.ac97_index in self.ac97, "read from unexpected codec register"
+            return 0xFFFF if self.ac97_dead else self.ac97[self.ac97_index]
         assert offset in self.ports, f"read from unexpected port {offset:#x}"
         assert size == (2 if offset == 0x18 else 4)
         return self.ports[offset]
 
     def write(self, offset, size, value, interrupts_on):
-        assert size == (2 if offset == 0x18 else 4), "wrong port width"
-        if offset in (0x00, 0x04, 0x20, 0x24):
+        assert size == {0x18: 2, 0x1C: 2, 0x1E: 1}.get(offset, 4), "wrong port width"
+        if offset in (0x00, 0x04, 0x20, 0x24, 0x1C, 0x1E):
             assert not interrupts_on, "index/data access can be interrupted"
         if offset in (0x00, 0x20):
             assert value & 0xFFFF == 0, "channel must be 0"
             self.ports[offset] = value
             return
-        if offset == 0x04:
+        if offset == 0x1E:
+            self.ac97_index = value
+        elif offset == 0x1C:
+            assert self.ac97_index in self.ac97, "write to unexpected codec register"
+            # The codec gets one register per sample, faster writes are lost.
+            if self.clock - self.ac97_time >= 2 * 64 or not self.clock_step:
+                self.ac97[self.ac97_index] = value
+            self.ac97_time = self.clock
+            self.writes.append(("ac97", self.ac97_index, value))
+        elif offset == 0x04:
             reg = self.ports[0x00] >> 16
             if reg >= 0x400:
                 assert self.chip[0x53] == 0x20000, "DSP changed while it runs"
@@ -303,20 +327,30 @@ def check_setup(card, gpio=0x4B40):
     expected = dict(SETUP)
     expected["port", 0x18] = gpio
     done = {(kind, reg): v for kind, reg, v in card.writes
-            if not (kind == "chip" and (reg >= 0x400 or reg == 0x53))}
+            if not (kind == "ac97" or kind == "chip" and (reg >= 0x400 or reg == 0x53))}
     assert done == expected, done
     order = [(kind, reg) for kind, reg, _ in card.writes if (kind, reg) in expected]
     assert order[-3:] == [("port", 0x34), ("port", 0x14), ("port", 0x18)], order
 
 
-def check_mix(card, boost=2, align=True):
+def check_mix(card, boost=2, align=True, volume=100, cd=100, analog=False):
     pcm = [lambda n: 1000 * n, lambda n: -7000 * n]
     inputs = {bus: lambda n: 10 ** 6 for bus in range(0x60)}  # must not be heard
     inputs.update({0x00: pcm[0], 0x01: pcm[1], 0x04: lambda n: 3, 0x05: lambda n: 5,
-                   0x42: lambda n: 70, 0x43: lambda n: 90})
+                   0x42: lambda n: 70, 0x43: lambda n: 90,
+                   0x4A: lambda n: 2000 * n, 0x4B: lambda n: 300 * n})
     out = play(card.chip, inputs, 8)
-    left = [boost * pcm[0](n) + 73 for n in range(8)]
-    right = [boost * pcm[1](n) + 95 for n in range(8)]
+
+    def mix(n, side):
+        other = (3, 5)[side] + (analog and (2000, 300)[side] * n)
+        return (boost * pcm[side](n) + other + (70, 90)[side] * cd / 100) * volume / 100
+
+    left, right = ([mix(n, side) for n in range(8)] for side in (0, 1))
+    if volume < 100 or cd < 100:    # each input may be rounded down
+        for o in LEFT_OUTPUTS:
+            out[o] = [e if e - 6 < v <= e else v for v, e in zip(out[o], left)]
+            shift = [0] + right[:-1] if o == 0x60 and align else right
+            out[o + 1] = [e if e - 6 < v <= e else v for v, e in zip(out[o + 1], shift)]
     assert set(out) == {o + s for o in LEFT_OUTPUTS for s in (0, 1)}
     for o in LEFT_OUTPUTS:
         assert out[o] == left, hex(o)
@@ -327,14 +361,67 @@ def check_mix(card, boost=2, align=True):
 def test_default():
     dos, card = run()
     assert dos.code == 0 and "analog on, game sound +6 dB" in dos.text, dos.text
+    assert "Volume 100%, digital CD 100%, analog CD 0%, Line In 0%" in dos.text
+    check_setup(card)
+    check_mix(card)
+    assert not [w for w in card.writes if w[0] == "ac97"]
+
+
+def test_saturation():
+    loud = {0x00: lambda n: 0x7FFFFFFF, 0x01: lambda n: -0x80000000}
+    _, card = run()
+    out = play(card.chip, loud, 3)
+    assert out[0x68] == [0x7FFFFFFF] * 3 and out[0x69] == [-0x80000000] * 3
+    _, card = run("/V:25")  # twice the sound at 25% is half of full scale
+    out = play(card.chip, loud, 3)
+    assert abs(out[0x68][2] - 0x40000000) < 2000 and abs(out[0x69][2] + 0x40000000) < 2000
+
+
+def test_volumes():
+    for arguments, volume, cd, analog, line_reg, cd_reg in (
+            ("/VOLUME:50", 50, 100, False, 0x8808, 0x8808),
+            ("/v:0", 0, 100, False, 0x8808, 0x8808),
+            ("/V:100 /C:0 /L:0", 100, 0, False, 0x8808, 0x8808),
+            ("/CD:100", 100, 100, True, 0x9F1F, 0x0808),
+            ("/cd:50", 100, 50, True, 0x9F1F, 0x0C0C),
+            ("/LINE:100", 100, 100, True, 0x0808, 0x9F1F),
+            ("-l:75 -c:25 -v:10", 10, 25, True, 0x0A0A, 0x1010),
+            ("/LINE:1 /CD:2 /V:99", 99, 2, True, 0x1F1F, 0x1F1F),
+            ("/L:9 /L:71", 100, 100, True, 0x0A0A, 0x9F1F)):    # the last one counts
+        dos, card = run(arguments)
+        assert dos.code == 0, (arguments, dos.text)
+        check_setup(card)
+        check_mix(card, volume=volume, cd=cd, analog=analog)
+        assert (card.ac97[0x10], card.ac97[0x12]) == (line_reg, cd_reg), arguments
+        if analog:
+            assert (card.ac97[0x02], card.ac97[0x18], card.ac97[0x26]) == (0, 0x8808, 0)
+            assert card.ac97[0x0E] == 0x8008
+        else:
+            assert not [w for w in card.writes if w[0] == "ac97"], arguments
+    dos, card = run("/L:80 /NOB /NOA /D")
+    check_setup(card, gpio=0x4B00)
+    check_mix(card, boost=1, align=False, analog=True)
+
+
+def test_inputs_off_again():
+    card = Card()
+    run("/L:80 /C:30 /V:20", card)
+    card.writes.clear()
+    run("", card)
     check_setup(card)
     check_mix(card)
 
 
-def test_saturation():
-    _, card = run()
-    out = play(card.chip, {0x00: lambda n: 0x7FFFFFFF, 0x01: lambda n: -0x80000000}, 3)
-    assert out[0x68] == [0x7FFFFFFF] * 3 and out[0x69] == [-0x80000000] * 3
+def test_bad_codec():
+    card = Card()
+    card.ac97_dead = True
+    dos, _ = run("/LINE:50", card)
+    assert dos.code == 1 and "AC97 codec" in dos.text
+    check_mix(card, analog=True)    # the rest works anyway
+    card = Card()
+    card.clock_step = 0     # must not hang
+    dos, _ = run("/LINE:50", card)
+    assert dos.code == 0
 
 
 def test_no_leftovers():
@@ -366,7 +453,7 @@ def test_status_changes_nothing():
     assert dos.code == 0 and not card.writes
     assert "Nothing was changed" in dos.text and "18 instructions in use" in dos.text
     assert " 261: 6 061 504 505 0C0" in dos.text and "P16V 6E  FF000000" in dos.text
-    assert "GPIO     00004B00" in dos.text
+    assert "GPIO     00004B00" in dos.text and "AC97 10  00008808" in dos.text
     lines = dos.text.replace("\r", "").split("\n")
     assert len(lines) <= 25 and max(map(len, lines)) < 80, dos.text
 
@@ -395,13 +482,25 @@ def test_tones():
                 assert 0x0FF00000 < max(wave) < 0x10100000
 
 
+def test_tone_volume():
+    _, card = run("/TEST /V:50 /L:50")
+    out = play(card.started[1], {0x4A: lambda n: 12345}, 4800)
+    assert 0x07F00000 < max(out[0x68]) < 0x08100000 and not any(out[0x69])
+    check_mix(card, volume=50, analog=True)
+
+
 def test_command_line_errors():
-    for arguments in ("/X", "/NO", "/", "D", "/STATUSX"):
+    for arguments in ("/X", "/NO", "/", "D", "/STATUSX", "/V", "/V:", "/V:101", "/V:-1",
+                      "/V:5x", "/V50", "/V:99999999", "/LINE", "/CD:", "/S:5", "/S:", "/:5",
+                      "/VOLUMEX:5", "/V:5:5"):
         dos, card = run(arguments)
         assert dos.code == 2 and not card.writes, arguments
     for arguments in ("/?", "/h", "/HELP /S"):
         dos, card = run(arguments)
         assert dos.code == 0 and not card.writes and "Usage" in dos.text
+    for arguments in ("/?", "/X"):
+        lines = run(arguments)[0].text.replace("\r", "").split("\n")
+        assert len(lines) <= 25 and max(map(len, lines)) < 80, lines
 
 
 def test_card_detection():

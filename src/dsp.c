@@ -36,6 +36,7 @@
 #define IN_PCM              0x000
 #define IN_MIDI             0x004
 #define IN_CD               0x042
+#define IN_ANALOG           0x04A   /* analog mix of the AC97 codec (section 9) */
 
 #define OUT_SPDIF           0x060
 #define OUT_HEADPHONE       0x064
@@ -55,12 +56,25 @@ enum
     SINE,
     COSINE,
     TONE_STEP,
+    PCM_PART,
+    CD_PART,
+    MIDI_PART,
+    ANALOG_PART,
+    GAIN_ALL,
+    GAIN_CD,
     GPR_COUNT
 };
 
 #define GPR(n)              (REG_GPR + (n))
 
-/** Starting values of the DSP registers in use, in the order of the enum above. */
+/* Levels are in 1/10000, so that two volumes in percent can be multiplied. */
+#define FULL_LEVEL          (FULL_VOLUME * FULL_VOLUME)
+#define GAIN_PER_LEVEL      214748UL    /* 0x7FFFFFFF / FULL_LEVEL */
+
+/**
+ * Starting values of the DSP registers in use, in the order of the enum above.
+ * dsp_load() sets the gains.
+ */
 static const u32 gpr_start[GPR_COUNT] =
 {
     0x00000000UL,   /* MIX_LEFT */
@@ -68,7 +82,13 @@ static const u32 gpr_start[GPR_COUNT] =
     0x00000000UL,   /* LATE_RIGHT */
     0x00000000UL,   /* SINE */
     0x10000000UL,   /* COSINE: tone level, 1/8 of full scale */
-    0x075F0A5CUL    /* TONE_STEP: 440 Hz (section 6) */
+    0x075F0A5CUL,   /* TONE_STEP: 440 Hz (section 6) */
+    0x00000000UL,   /* PCM_PART */
+    0x00000000UL,   /* CD_PART */
+    0x00000000UL,   /* MIDI_PART */
+    0x00000000UL,   /* ANALOG_PART */
+    0x00000000UL,   /* GAIN_ALL */
+    0x00000000UL    /* GAIN_CD */
 };
 
 struct instruction
@@ -81,7 +101,7 @@ static const struct instruction do_nothing = { OP_SKIP, ZERO, ZERO, LARGEST, ZER
 
 /**
  * The DSP program that is being put together, starting at slot 0. The longest one
- * has 15 instructions.
+ * has 23 instructions.
  */
 static struct instruction program[24];
 
@@ -122,23 +142,57 @@ static void add_copy(u16 to, u16 from)
 }
 
 /**
- * Appends the instructions that mix game sound, CD and MIDI into MIX_LEFT and
- * MIX_RIGHT.
+ * Appends the instruction that makes a sound quieter. At full level, there is
+ * nothing to do and nothing is appended.
  *
- * @param [in] features  DSP_BOOST makes the game sound 6 dB louder, other flags are ignored
+ * @param [in] from   the address of the sound
+ * @param [in] to     the address for the quieter sound
+ * @param [in] gain   the address of the gain that belongs to the level
+ * @param [in] level  the level, 0 to FULL_LEVEL
+ * @return the address where the sound is now: from at full level, otherwise to
  */
-static void add_game_sound(unsigned features)
+static u16 add_quieter(u16 from, u16 to, u16 gain, u16 level)
+{
+    if (level == FULL_LEVEL)
+    {
+        return from;
+    }
+    add(OP_MUL_ADD, to, ZERO, gain, from);
+    return to;
+}
+
+/**
+ * Appends the instructions that mix game sound, CD, MIDI and the analog inputs
+ * into MIX_LEFT and MIX_RIGHT.
+ *
+ * The volume is applied before mixing, so a lower volume also prevents
+ * distortion when the sum would be too loud.
+ *
+ * @param [in] features   DSP_BOOST makes the game sound 6 dB louder, DSP_ANALOG_IN adds the
+ *                        analog inputs. Other flags are ignored
+ * @param [in] all_level  the level of everything except the CD, 0 to FULL_LEVEL
+ * @param [in] cd_level   the level of the digital CD input, 0 to FULL_LEVEL
+ */
+static void add_game_sound(unsigned features, u16 all_level, u16 cd_level)
 {
     int side;
 
     for (side = 0; side < 2; side++)
     {
-        u16 mix = GPR(MIX_LEFT + side);
-        u16 pcm = IN_PCM + side;
+        u16 mix    = GPR(MIX_LEFT + side);
+        u16 pcm    = add_quieter(IN_PCM + side, GPR(PCM_PART), GPR(GAIN_ALL), all_level);
+        u16 cd     = add_quieter(IN_CD + side, GPR(CD_PART), GPR(GAIN_CD), cd_level);
+        u16 midi   = add_quieter(IN_MIDI + side, GPR(MIDI_PART), GPR(GAIN_ALL), all_level);
+        u16 analog = ZERO;
+
+        if (features & DSP_ANALOG_IN)
+        {
+            analog = add_quieter(IN_ANALOG + side, GPR(ANALOG_PART), GPR(GAIN_ALL), all_level);
+        }
 
         /* +6 dB: the game sound is added twice */
-        add(OP_SUM, mix, IN_CD + side, pcm, features & DSP_BOOST ? pcm : ZERO);
-        add(OP_SUM, mix, mix, IN_MIDI + side, ZERO);
+        add(OP_SUM, mix, cd, pcm, features & DSP_BOOST ? pcm : ZERO);
+        add(OP_SUM, mix, mix, midi, analog);
     }
 }
 
@@ -148,13 +202,17 @@ static void add_game_sound(unsigned features)
  *
  * @param [in] features  DSP_TONE_LEFT and DSP_TONE_RIGHT select the sides with the tone,
  *                       the other side is silent. Other flags are ignored
+ * @param [in] level     the level of the tone, 0 to FULL_LEVEL
  */
-static void add_test_tone(unsigned features)
+static void add_test_tone(unsigned features, u16 level)
 {
+    u16 tone;
+
     add(OP_MUL_ADD, GPR(SINE),   GPR(SINE),   GPR(COSINE), GPR(TONE_STEP));
     add(OP_MUL_SUB, GPR(COSINE), GPR(COSINE), GPR(SINE),   GPR(TONE_STEP));
-    add_copy(GPR(MIX_LEFT),  features & DSP_TONE_LEFT  ? GPR(SINE) : ZERO);
-    add_copy(GPR(MIX_RIGHT), features & DSP_TONE_RIGHT ? GPR(SINE) : ZERO);
+    tone = add_quieter(GPR(SINE), GPR(PCM_PART), GPR(GAIN_ALL), level);
+    add_copy(GPR(MIX_LEFT),  features & DSP_TONE_LEFT  ? tone : ZERO);
+    add_copy(GPR(MIX_RIGHT), features & DSP_TONE_RIGHT ? tone : ZERO);
 }
 
 /**
@@ -247,28 +305,32 @@ static const struct instruction *wanted(u16 slot)
     return slot < program_length ? &program[slot] : &do_nothing;
 }
 
-int dsp_load(unsigned features)
+int dsp_load(const struct dsp_setup *setup)
 {
+    u16 all_level = setup->volume * FULL_VOLUME;
+    u16 cd_level  = setup->volume * setup->cd_volume;
     struct instruction check;
     int good = 1;
     u16 i;
 
     program_length = 0;
-    if (features & (DSP_TONE_LEFT | DSP_TONE_RIGHT))
+    if (setup->features & (DSP_TONE_LEFT | DSP_TONE_RIGHT))
     {
-        add_test_tone(features);
+        add_test_tone(setup->features, all_level);
     }
     else
     {
-        add_game_sound(features);
+        add_game_sound(setup->features, all_level, cd_level);
     }
-    add_outputs(features);
+    add_outputs(setup->features);
 
     reg_write(CHIP, REG_DSP_CONTROL, DSP_STOP);
     for (i = 0; i < GPR_COUNT; i++)
     {
         reg_write(CHIP, GPR(i), gpr_start[i]);
     }
+    reg_write(CHIP, GPR(GAIN_ALL), all_level * GAIN_PER_LEVEL);
+    reg_write(CHIP, GPR(GAIN_CD),  cd_level * GAIN_PER_LEVEL);
     for (i = 0; i < SLOTS; i++)
     {
         write_slot(i, wanted(i));

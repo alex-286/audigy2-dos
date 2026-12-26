@@ -290,8 +290,8 @@ static void read_slot(u16 slot, struct instruction *out)
  */
 static int same(const struct instruction *p, const struct instruction *q)
 {
-    return p->op == q->op && p->r == q->r && p->a == q->a
-        && p->x == q->x && p->y == q->y;
+    return p->op == q->op && p->r == q->r && p->a == q->a &&
+           p->x == q->x && p->y == q->y;
 }
 
 /**

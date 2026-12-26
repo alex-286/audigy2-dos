@@ -289,9 +289,9 @@ enum card_result card_find(struct card *card)
     {
         location = (u16)found;
         card->subsystem = pci_config(PCI_READ_WORD, location, CONFIG_SUBSYSTEM);
-        if (pci_config(PCI_READ_BYTE, location, CONFIG_REVISION) != REVISION_AUDIGY2
-            || card->subsystem == SUBSYSTEM_EMU1010
-            || card->subsystem == SUBSYSTEM_EMU0404)
+        if (pci_config(PCI_READ_BYTE, location, CONFIG_REVISION) != REVISION_AUDIGY2 ||
+            card->subsystem == SUBSYSTEM_EMU1010 ||
+            card->subsystem == SUBSYSTEM_EMU0404)
         {
             result = CARD_UNSUPPORTED;
             continue;
@@ -301,8 +301,8 @@ enum card_result card_find(struct card *card)
         io_base = pci_config(PCI_READ_WORD, location, CONFIG_BASE_ADDRESS) & 0xFFFC;
         card->io  = io_base;
         card->irq = (u8)pci_config(PCI_READ_BYTE, location, CONFIG_IRQ);
-        if (io_base == 0
-            || !(pci_config(PCI_READ_WORD, location, CONFIG_COMMAND) & COMMAND_PORTS_ON))
+        if (io_base == 0 ||
+            !(pci_config(PCI_READ_WORD, location, CONFIG_COMMAND) & COMMAND_PORTS_ON))
         {
             return CARD_PORTS_OFF;
         }

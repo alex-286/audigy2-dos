@@ -117,6 +117,9 @@ class Card:
             self.writes.append(("port", offset, value))
 
 
+COPYRIGHT = "(c) 2026 Alexander Schmidt <alex-286@web.de>"
+
+
 class Dos:
     """Just enough of a PC to run a small real mode EXE."""
     PSP, ENV = 0x1000, 0x0F00
@@ -162,6 +165,7 @@ class Dos:
             raise self.error
         assert self.code is not None, "program didn't exit"
         self.text = self.output.decode("ascii")
+        assert self.text.split("\r\n")[1] == COPYRIGHT, self.text      # below the title
 
     def guard(self, function):
         def call(uc, *args):

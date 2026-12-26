@@ -129,11 +129,10 @@ L-p16v and kX disagree about which of bits 2 and 4 in SRCSel means S/PDIF and wh
 means I2S. It makes no difference here because both are set.
 
 SBEINIT leaves HCFG2 = 0, so the P16V is off (Dump). Linux and kX set bit 0 of HCFG2
-(L-main, kX), and so does A2CONF. It isn't proven that S/PDIF needs this bit: SBEZS 1.0a,
-another DOS tool, claims S/PDIF support but doesn't set it (seen in the simulator).
+(L-main, kX), and so does A2CONF.
 SBEINIT also leaves 0x0000F000 in SPBYPASS, and that alone silences S/PDIF (Test).
 
-Tried one by one with a tone from the DSP, with all other settings as listed here (Test):
+Effect of single changes, with all other settings as listed here (Test):
 
 | Change | S/PDIF |
 |---|---|
@@ -172,7 +171,7 @@ Addresses used:
 | Address | Meaning | Source |
 |---|---|---|
 | 0x000 / 0x001 | PCM left / right. SBEINIT plays the game sound here | L-uapi, Dump |
-| 0x004 / 0x005 | MIDI left / right. SBEINIT's program doesn't read them | L-uapi, Dump |
+| 0x004 / 0x005 | MIDI left / right. A2MIDI plays its music here. SBEINIT's program doesn't read them | L-uapi, Dump, Test |
 | 0x00C | MIDI reverb. SBEINIT's program doesn't read it, so A2CONF doesn't either | L-uapi, Dump |
 | 0x042 / 0x043 | digital CD input left / right | L-uapi, Dump |
 | 0x04A / 0x04B | analog inputs left / right, see section 9 | L-uapi, L-fx |
@@ -284,12 +283,6 @@ read 0x04A/0x04B.
 
 ## 10. Not tested on hardware
 
-- Volume, analog CD and Line In (section 9 and the volume in section 6). It isn't known how
-  loud Line In is compared to the game sound.
+- Volume, analog CD and Line In (section 9 and the volume in section 6).
 - Audigy 2 cards other than the SB0350. They have the same chips according to L-main.
-- The +6 dB gain. It is the same calculation as in SBEINIT's program, but nobody has
-  reported on how it sounds yet.
-- Sound on the MIDI buses (0x004, 0x005, 0x00C). It isn't known whether SBEINIT ever
-  sends anything there. Its own DSP program would not play it.
-- S/PDIF at 96 kHz. It was silent in one test, but the S/PDIF cable was loose then.
-- Headphone and rear outputs: fed, but nobody has reported on them.
+- Headphone and rear outputs.

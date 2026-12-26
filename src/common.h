@@ -1,5 +1,5 @@
 /**
- * Types and macros that all parts of A2CONF use.
+ * Types and macros that all programs use.
  *
  * @copyright Copyright (c) 2026 Alexander Schmidt
  *            SPDX-License-Identifier: MIT
@@ -13,6 +13,9 @@
 typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned long  u32;
+
+/** Every program shows this line below its title. */
+#define COPYRIGHT "(c) 2026 Alexander Schmidt <alex-286@web.de>\n"
 
 /**
  * Number of elements in an array. Doesn't work with pointers, and so not with

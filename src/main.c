@@ -426,7 +426,7 @@ int main(int argc, char **argv)
     int analog_cd_volume = 0, line_volume = 0;
     int i, number, good, inputs_good = 1;
 
-    printf("A2CONF 1.1 - output setup for Audigy 2 cards\n");
+    printf("A2CONF 1.1 - output setup for Audigy 2 cards\n" COPYRIGHT);
     for (i = 1; i < argc; i++)
     {
         flag = parse_option(argv[i], &number);
@@ -470,8 +470,8 @@ int main(int argc, char **argv)
         printf("Warning: the card isn't started yet. Run SBEINIT first, then A2CONF.\n");
     }
 
-    setup.features = (chosen & OPT_NOBOOST ? 0 : DSP_BOOST)
-                   | (chosen & OPT_NOALIGN ? 0 : DSP_ALIGN);
+    setup.features = (chosen & OPT_NOBOOST ? 0 : DSP_BOOST) |
+                     (chosen & OPT_NOALIGN ? 0 : DSP_ALIGN);
     if (line_volume > 0 || analog_cd_volume > 0)
     {
         setup.features |= DSP_ANALOG_IN;

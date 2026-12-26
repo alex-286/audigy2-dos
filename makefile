@@ -3,6 +3,7 @@
 # Set up the compiler first, for example with C:\WATCOM\owsetenv.bat, then:
 #   wmake          build the program
 #   wmake test     run it against a simulated card (needs Python and unicorn)
+#   wmake release  build all programs and pack them into build/a2dos10.zip (needs Python)
 #   wmake clean    delete the build folder
 
 !ifndef %WATCOM
@@ -37,6 +38,12 @@ $(BUILD)/dsp.obj:  src/dsp.c  src/common.h src/card.h src/dsp.h
 
 test: $(EXE) .SYMBOLIC
 	python test/test_a2conf.py $(EXE)
+
+release: $(EXE) .SYMBOLIC
+	cd midi
+	wmake -h
+	cd ..
+	python release/make_zip.py $(BUILD) $(BUILD)/a2dos10.zip
 
 clean: .SYMBOLIC
 	rm -rf $(BUILD)

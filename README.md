@@ -59,9 +59,9 @@ follow [Creative's manual](https://docs.rs-online.com/513e/0900766b800c836f.pdf)
    If you start DOS from a boot menu in `CONFIG.SYS`, the lines of steps 2 to 4 must be in the parts
    for your DOS entry.
 
-4. **Add A2CONF and A2MIDI.** Copy `A2CONF.EXE`, `A2MIDI.EXE` (see [Build](#build)) and your
-   soundfont to a folder, for example `C:\A2`. Then add these lines to `AUTOEXEC.BAT`, below
-   `SBEINIT.COM`:
+4. **Add A2CONF and A2MIDI.** Copy `A2CONF.EXE`, `A2MIDI.EXE` (from the release ZIP, or see
+   [Build](#build)) and your soundfont to a folder, for example `C:\A2`. Then add these lines to
+   `AUTOEXEC.BAT`, below `SBEINIT.COM`:
 
        C:\A2\A2CONF
        C:\A2\A2MIDI C:\A2\YOURFONT.SF2
@@ -191,7 +191,10 @@ The finished programs are `build/a2conf.exe` and `build/midi/a2midi.exe`, all ot
 are in `build` too.
 
 `wmake test` in the same folders runs them in a CPU emulator against a simulated card.
-It needs Python 3 and `pip install unicorn`. `wmake clean` in the main folder deletes the
+It needs Python 3 and `pip install unicorn`.
+
+In the main folder, `wmake release` packs both programs and
+[a2readme.txt](release/a2readme.txt) into `build/a2dos10.zip`, and `wmake clean` deletes the
 `build` folder.
 
 ## How it works

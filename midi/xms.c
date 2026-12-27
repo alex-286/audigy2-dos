@@ -114,6 +114,11 @@ int xms_alloc(u16 kb, struct xms_block *block)
 
 void xms_release(const struct xms_block *block)
 {
+    /* The block can be from an earlier program. */
+    if (!find_driver())
+    {
+        return;
+    }
     call_driver(0x0D00, block->handle);     /* unlock */
     call_driver(0x0A00, block->handle);
 }

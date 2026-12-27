@@ -71,6 +71,8 @@ struct engine_header
     u32  foreign_first[2];  /* the same at the start */
     u32  restless;          /* free voices that were still running after we had stopped them */
     u32  position;          /* where the last voice was that SBEINIT has used later */
+
+    u16  is_later;          /* set by the loader: 1 if #foreign is from an earlier engine */
 };
 
 #pragma pack(pop)

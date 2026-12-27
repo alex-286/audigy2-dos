@@ -146,7 +146,16 @@ Add A2MIDI to `AUTOEXEC.BAT` in a line after A2CONF, with the path of your sound
 Then choose General MIDI on the MIDI port of the card (usually 330) in the setup of your games.
 
 A2MIDI stays resident and uses 8 KB of conventional memory. Don't load it with `LH`, it doesn't
-work in upper memory. To remove it or to change the soundfont, restart the PC.
+work in upper memory. To remove it, restart the PC.
+
+You can change the soundfont at any time, without a restart:
+
+    A2MIDI C:\A2\OTHER.SF2
+
+The new soundfont replaces the old one in extended memory. If its file is missing or damaged, the
+old one stays. If something goes wrong later, for example because there isn't enough memory,
+`SBEINIT` plays the music until you load a soundfont again. So far, changing the soundfont has only
+been tested against a simulated card.
 
 | Option | Effect |
 |---|---|

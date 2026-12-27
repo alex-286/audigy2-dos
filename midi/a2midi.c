@@ -3,7 +3,7 @@
  *
  * Runs after SBEINIT, which still plays everything else, and after A2CONF. The first call
  * loads the soundfont and stays resident, see CAPTURE.md. Every further call shows whether the
- * driver works. Restart the PC to remove it.
+ * driver works, or replaces the soundfont. Restart the PC to remove the driver.
  *
  * The extended memory contains, in this order: the engine (engine.c), the sounds and the
  * presets of the soundfont, and its samples.
@@ -31,7 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SIGNATURE       "A2MIDI10"
+#define SIGNATURE       "A2MIDI11"
 #define NAME_LENGTH     6       /* the signature without the version */
 #define NMI             2
 #define DOS_INT         0x21
@@ -40,6 +40,8 @@
 #define SILENCE         128     /* samples before the first and after the last sound */
 #define MOST_ZONES      0xFFFFU
 #define CHUNK           4096    /* samples that are read at once */
+#define FADE_TICKS      2       /* until all voices are quiet, 1/18 second each */
+#define STOP_TICKS      18      /* how long a voice may still be shown as running */
 
 /** The memory for everything. */
 static struct xms_block memory;
@@ -51,6 +53,28 @@ static struct engine_header header;
 static u32 samples_offset;
 
 static s16 buffer[CHUNK];
+
+/**
+ * Waits, using the clock of the BIOS.
+ *
+ * @param [in] ticks  how long to wait, 18.2 are one second
+ */
+static void wait_ticks(u16 ticks)
+{
+    volatile u32 __far *clock = MK_FP(0x40, 0x6C);
+    u32 last = *clock;
+
+    while (ticks > 0)
+    {
+        u32 now = *clock;
+
+        if (now != last)
+        {
+            last = now;
+            ticks--;
+        }
+    }
+}
 
 /* --- Engine --------------------------------------------------------------- */
 
@@ -126,11 +150,11 @@ static u32 descriptor_high(u32 base, u32 flags)
 /**
  * Prepares the connection between the resident part and the engine.
  *
- * @param [in] size  the size of the engine and the tables in bytes
+ * @param [out] link  the connection, in the resident part
+ * @param [in]  size  the size of the engine and the tables in bytes
  */
-static void prepare_engine(u32 size)
+static void prepare_engine(struct engine_link __far *link, u32 size)
 {
-    struct engine_link __far *link = &engine_link;
     u32 base   = (u32)FP_SEG(link) << 4;
     u32 engine = memory.physical;
     int i;
@@ -154,6 +178,20 @@ static void prepare_engine(u32 size)
     link->base        = engine;
     link->entry       = header.entry;
     link->stack       = header.size;
+    link->handle      = memory.handle;
+}
+
+/**
+ * Frees the memory of the engine and the soundfont. The card must not use it any more.
+ *
+ * @param [in,out] link  the connection to the engine
+ */
+static void free_memory(struct engine_link __far *link)
+{
+    memory.handle = link->handle;
+    link->handle  = 0;
+    link->base    = 0;
+    xms_release(&memory);
 }
 
 /* --- Soundfont ------------------------------------------------------------ */
@@ -318,15 +356,123 @@ static int load_samples(struct sf2_file *sf2)
 }
 
 /**
- * Loads the engine and a soundfont, and lets the card see the samples.
+ * Stops all voices that play samples of a soundfont. The chip can show a voice as running
+ * shortly after that, so this checks it and tries it again.
  *
- * @param [in] sf2     the soundfont
- * @param [in] engine  the file with the engine
- * @param [in] card    the card
+ * @param [in] start  the address of the first sample
+ * @param [in] end    the address after the last sample
+ * @return 1 if it worked, 0 if a voice is still running
+ */
+static int stop_voices(u32 start, u32 end)
+{
+    int attempt, running;
+    u16 i;
+
+    for (attempt = 0; attempt < STOP_TICKS; attempt++)
+    {
+        running = 0;
+        for (i = FIRST_VOICE; i < END_VOICE; i++)
+        {
+            if (voice_reads(i, start, end))
+            {
+                voice_stop(i);
+                running = 1;
+            }
+        }
+        if (!running)
+        {
+            return 1;
+        }
+        wait_ticks(1);
+    }
+    return 0;
+}
+
+/**
+ * Removes the soundfont of an earlier call and its engine, if there is one. Until the next one
+ * is ready, SBEINIT gets the music.
+ *
+ * @param [in,out] link          the connection to the engine
+ * @param [in]     command_port  the command port of the MIDI interface
  * @return NULL, or what is wrong
  */
-static const char *load(struct sf2_file *sf2, FILE *engine, const struct card *card)
+static const char *remove_soundfont(struct engine_link __far *link, u16 command_port)
 {
+    static struct engine_header old;
+    const u32 start = (u32)FIRST_PAGE * PAGE_SAMPLES;
+    u16 pages       = MOST_PAGES;
+    int is_intact, was_ready;
+
+    if (!link->handle)
+    {
+        return NULL;
+    }
+    if (!phys_read(link->base, &old, sizeof(old)))
+    {
+        return "can't read the memory of the driver";
+    }
+
+    /* Otherwise an earlier call was aborted, or a game has overwritten the engine. Then it must
+       not be called, and all pages that it may have used are cleared. */
+    is_intact = memcmp(old.signature, ENGINE_SIGNATURE, sizeof(old.signature)) == 0 &&
+                old.page_count <= MOST_PAGES;
+    if (is_intact && link->ready)
+    {
+        link->silence = 1;              /* all sounds fade out, see end_notes */
+        outp(command_port, 0xFF);
+        wait_ticks(FADE_TICKS);
+    }
+    was_ready   = is_intact && link->ready;     /* not if it has caused an exception now */
+    link->ready = 0;
+    if (is_intact)
+    {
+        /* The engine may only have noticed now that SBEINIT uses some of its voices. */
+        if (!phys_read(link->base, &old, sizeof(old)))
+        {
+            link->ready = was_ready;
+            return "can't read the memory of the driver";
+        }
+        pages = (u16)old.page_count;
+    }
+    if (!stop_voices(start, start + (u32)pages * PAGE_SAMPLES))
+    {
+        link->ready = was_ready;
+        return "the card doesn't stop playing";
+    }
+    if (!pages_map(FIRST_PAGE, pages, 0))
+    {
+        return "can't change the page table";
+    }
+    if (!is_intact)
+    {
+        link->is_later = 1;             /* an engine has run, but its list is gone */
+    }
+    else if (old.bytes)
+    {
+        /* The next engine must not use the voices of SBEINIT either. */
+        link->is_later   = 1;
+        link->foreign[0] = old.foreign[0];
+        link->foreign[1] = old.foreign[1];
+    }
+    free_memory(link);
+    return NULL;
+}
+
+/**
+ * Loads the engine and a soundfont, and lets the card see the samples. Replaces the
+ * soundfont of an earlier call, but only if the tables of the new one are fine.
+ *
+ * @param [in]     sf2           the soundfont
+ * @param [in]     engine        the file with the engine
+ * @param [in]     card          the card
+ * @param [in,out] link          the connection to the engine, in the resident part
+ * @param [in]     command_port  the command port of the MIDI interface
+ * @return NULL, or what is wrong
+ */
+static const char *load(struct sf2_file *sf2, FILE *engine, const struct card *card,
+                        struct engine_link __far *link, u16 command_port)
+{
+    const char *error;
     u32 pages = (sf2->data_size + 2 * SILENCE + PAGE_SAMPLES - 1) / PAGE_SAMPLES;
     u32 tables_end, size;
 
@@ -334,13 +480,18 @@ static const char *load(struct sf2_file *sf2, FILE *engine, const struct card *c
     {
         return "the soundfont is too large, 16 MB are possible";
     }
-    if (!pages_free(FIRST_PAGE, (u16)pages))
-    {
-        return "the sample memory of the card is in use";
-    }
     if (!list_presets(sf2, 0))
     {
         return "the soundfont has no sounds, or it is damaged";
+    }
+    error = remove_soundfont(link, command_port);
+    if (error)
+    {
+        return error;
+    }
+    if (!pages_free(FIRST_PAGE, (u16)pages))
+    {
+        return "the sample memory of the card is in use";
     }
     header.samples_start = (u32)FIRST_PAGE * PAGE_SAMPLES;
     header.samples_end   = header.samples_start + pages * PAGE_SAMPLES;
@@ -352,6 +503,9 @@ static const char *load(struct sf2_file *sf2, FILE *engine, const struct card *c
     header.unused_page   = pages_unused();
     header.first_voice   = FIRST_VOICE;
     header.end_voice     = END_VOICE;
+    header.is_later      = link->is_later;
+    header.foreign[0]    = link->foreign[0];
+    header.foreign[1]    = link->foreign[1];
     tables_end           = header.presets + (u32)preset_count * sizeof(struct engine_preset);
 
     /* One page more, because the block may start in the middle of a page. */
@@ -365,15 +519,15 @@ static const char *load(struct sf2_file *sf2, FILE *engine, const struct card *c
     }
     samples_offset = ((memory.physical + tables_end + 4095) & ~4095UL) - memory.physical;
     header.samples = samples_offset;
-    prepare_engine(tables_end);
+    prepare_engine(link, tables_end);
     if (!load_engine(engine))
     {
-        xms_release(&memory);
+        free_memory(link);
         return "can't load the engine";
     }
     if (!load_samples(sf2) || !list_presets(sf2, 1))
     {
-        xms_release(&memory);
+        free_memory(link);
         return "can't load the soundfont";
     }
     if (!pages_map(FIRST_PAGE, (u16)pages, memory.physical + samples_offset))
@@ -394,28 +548,6 @@ struct step
 };
 
 #define END_OF_DATA     0xFF
-
-/**
- * Waits, using the clock of the BIOS.
- *
- * @param [in] ticks  how long to wait
- */
-static void wait_ticks(u16 ticks)
-{
-    volatile u32 __far *clock = MK_FP(0x40, 0x6C);
-    u32 last = *clock;
-
-    while (ticks > 0)
-    {
-        u32 now = *clock;
-
-        if (now != last)
-        {
-            last = now;
-            ticks--;
-        }
-    }
-}
 
 /**
  * Plays some notes through the MIDI port, as a game would do.
@@ -469,10 +601,21 @@ static struct catch_data __far *find_resident(void)
  * @param [in] data  the data of the resident part, it must have the version of this program
  * @return the connection
  */
-static const struct engine_link __far *find_link(const struct catch_data __far *data)
+static struct engine_link __far *find_link(const struct catch_data __far *data)
 {
     /* Everything has the same offset in the resident part of the earlier call. */
     return MK_FP(FP_SEG(data), FP_OFF(&engine_link));
+}
+
+/**
+ * Shows why the driver is off, and what to do.
+ *
+ * @param [in] link  the connection to the engine
+ */
+static void print_off(const struct engine_link __far *link)
+{
+    printf("%s, and SBEINIT plays the music. Load a\nsoundfont to use the driver again.\n",
+           link->base ? "The driver has stopped after an error" : "No soundfont is loaded");
 }
 
 /**
@@ -486,12 +629,15 @@ static void print_summary(const struct catch_data __far *data)
 
     if (!link->ready)
     {
-        printf("The driver has stopped after an error, and SBEINIT plays the music. Restart the\n"
-               "PC to use the driver again.\n");
+        print_off(link);
     }
     else
     {
         printf("The driver is ready for General MIDI on port %03X.\n", data->data_port);
+    }
+    if (!link->base)
+    {
+        return;
     }
     if (!phys_read(link->base, &header, sizeof(header)))
     {
@@ -515,6 +661,11 @@ static void print_summary(const struct catch_data __far *data)
  */
 static void print_engine(const struct engine_link __far *link)
 {
+    if (!link->base)
+    {
+        printf("Engine: no soundfont is loaded\n");
+        return;
+    }
     if (!phys_read(link->base, &header, sizeof(header)))
     {
         printf("Engine: can't read its memory\n");
@@ -569,17 +720,13 @@ static void print_status(const struct catch_data __far *data)
  * Connects the resident part to EMM386, the NMI and all interrupts that it needs.
  *
  * @param [in] card  the card
- * @param [in] both  1 if SBEINIT shall play the notes, too
  * @return 1 if it worked, 0 if EMM386 doesn't pass on the MIDI port
  */
-static int install(const struct card *card, int both)
+static int install(const struct card *card)
 {
-    catch_data.data_port    = catch_midi_port();
-    catch_data.command_port = catch_data.data_port + 1;
     catch_data.hcfg_port    = card->io + PORT_HCFG;
     catch_pm.catching       = 1;
     catch_pm.first_block    = catch_first_block();
-    engine_link.both        = both;
     if (!install_trap())
     {
         return 0;
@@ -589,18 +736,18 @@ static int install(const struct card *card, int both)
     catch_data.old_int21 = (void __far *)_dos_getvect(DOS_INT);
     _dos_setvect(DOS_INT, int21_handler);
     catch_hook_interrupts();
-    engine_link.ready = 1;
     return 1;
 }
 
 /**
  * Sends a byte without a meaning to the MIDI port and checks whether the engine gets it.
  *
+ * @param [in] port  the MIDI port
  * @return 1 if it does, otherwise 0
  */
-static int engine_works(void)
+static int engine_works(u16 port)
 {
-    outp(catch_data.data_port, 0xFE);
+    outp(port, 0xFE);
     return phys_read(memory.physical, &header, sizeof(header)) && header.bytes == 1;
 }
 
@@ -629,8 +776,9 @@ static void print_usage(void)
            "EMM386. Run it after SBEINIT and A2CONF.\n\n"
            "Usage: A2MIDI soundfont.sf2 [/TEST] [/BOTH]\n"
            "       A2MIDI [/TEST] [/STATUS]\n\n"
-           "The first call loads the soundfont and stays resident. After that, a call\n"
-           "without a soundfont shows if the driver works. Restart the PC to remove it.\n\n"
+           "The first call loads the soundfont and stays resident. After that, a call with\n"
+           "another soundfont replaces it, and a call without one shows if the driver\n"
+           "works. Restart the PC to remove it.\n\n"
            "  /TEST    play some notes\n"
            "  /STATUS  show everything that the driver has counted, to find errors\n"
            "  /BOTH    let SBEINIT play the music of protected-mode games, too\n"
@@ -638,7 +786,7 @@ static void print_usage(void)
 }
 
 /**
- * Loads the driver, or shows whether it works.
+ * Loads the driver, replaces its soundfont, or shows whether it works.
  *
  * @param [in] argc  the number of arguments, including the program name
  * @param [in] argv  the arguments
@@ -647,6 +795,8 @@ static void print_usage(void)
 int main(int argc, char **argv)
 {
     struct catch_data __far *resident = find_resident();
+    struct catch_data __far *data     = resident ? resident : &catch_data;
+    struct engine_link __far *link    = find_link(data);
     const char *name = NULL;
     const char *error;
     struct sf2_file sf2;
@@ -655,7 +805,7 @@ int main(int argc, char **argv)
     int test = 0, both = 0, status = 0, result = 0;
     int i;
 
-    printf("A2MIDI 1.0 - soundfont MIDI for Audigy 2 cards\n" COPYRIGHT);
+    printf("A2MIDI 1.1 - soundfont MIDI for Audigy 2 cards\n" COPYRIGHT);
     for (i = 1; i < argc; i++)
     {
         if (stricmp(argv[i], "/TEST") == 0)
@@ -708,11 +858,11 @@ int main(int argc, char **argv)
         printf("Error: this doesn't work in upper memory. Load it without LH.\n");
         return 1;
     }
-    if (resident)
+    if (!name)
     {
-        if (name || both)
+        if (both)
         {
-            printf("Error: it is already loaded. Restart the PC to change something.\n");
+            printf("Error: /BOTH needs a soundfont.\n");
             return 1;
         }
         if (card_find(&card) != CARD_OK || pages_open(&card) != NULL)
@@ -759,32 +909,58 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (!resident)
+    {
+        catch_data.data_port    = catch_midi_port();
+        catch_data.command_port = catch_data.data_port + 1;
+    }
+
     /* Ctrl+C must not end the program while the card uses its memory. */
     signal(SIGINT, SIG_IGN);
-    error = load(&sf2, engine, &card);
+    error = load(&sf2, engine, &card, link, data->command_port);
     sf2_close(&sf2);
     fclose(engine);
     if (error)
     {
         printf("\nError: %s.\n", error);
+        if (resident && link->ready)
+        {
+            printf("The driver still uses the old soundfont.\n");
+        }
+        else if (resident)
+        {
+            print_off(link);
+        }
         return 1;
     }
     if (bad_ends)
     {
         printf("Warning: %u sounds don't end with silence and may hum.\n", bad_ends);
     }
-    if (!install(&card, both))
+    if (!resident && !install(&card))
     {
         printf("Error: EMM386 doesn't pass on the MIDI port. Is it loaded?\n");
         pages_map(FIRST_PAGE, MOST_PAGES, 0);
-        xms_release(&memory);
+        free_memory(link);
         return 1;
     }
-    if (engine_works())
+    link->both    = both;
+    link->fault   = NO_FAULT;
+    link->calls   = 0;
+    link->refused = 0;
+    link->ready   = 1;
+    if (engine_works(data->data_port))
     {
-        printf("The driver is ready and uses %u KB of conventional memory.\n",
-               (resident_size() + 63) / 64);
-        printf("Choose General MIDI on port %03X in your games.\n", catch_data.data_port);
+        if (resident)
+        {
+            printf("The driver is ready with the new soundfont.\n");
+        }
+        else
+        {
+            printf("The driver is ready and uses %u KB of conventional memory.\n",
+                   (resident_size() + 63) / 64);
+        }
+        printf("Choose General MIDI on port %03X in your games.\n", data->data_port);
     }
     else
     {
@@ -794,14 +970,18 @@ int main(int argc, char **argv)
     }
     if (test)
     {
-        play_test(catch_data.data_port);
+        play_test(data->data_port);
     }
     if (status)
     {
-        print_status(&catch_data);
+        print_status(data);
     }
     fflush(stdout);
     signal(SIGINT, SIG_DFL);
+    if (resident)
+    {
+        return result;
+    }
 
     /* Nobody needs a copy of the environment. */
     _dos_freemem(*(u16 __far *)MK_FP(_psp, 0x2C));

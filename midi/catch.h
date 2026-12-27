@@ -128,6 +128,9 @@ struct engine_link
     u32 idt[ENGINE_FAULTS][2];
     u32 sb_last;                    /* MIDI bytes until the last access to the Sound Blaster */
     u32 sb_pause;                   /* most MIDI bytes between two accesses to it */
+    u16 handle;                     /* the block of extended memory, 0 if there is none */
+    u16 is_later;                   /* 1 if an engine has already run */
+    u32 foreign[2];                 /* the voices of SBEINIT that it knew, for the next one */
 };
 
 #pragma pack(pop)

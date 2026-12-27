@@ -1,7 +1,7 @@
 Audigy 2 tools for DOS
 ======================
 
-A2CONF 1.1 and A2MIDI 1.0
+A2CONF 1.1 and A2MIDI 1.1
 Copyright (c) 2026 Alexander Schmidt, alex-286@web.de
 
 There is no official DOS driver for the Sound Blaster Audigy 2. Creative's
@@ -129,8 +129,17 @@ OPTIONS OF A2MIDI
   /HELP      show the options
 
 A2MIDI stays resident and uses 8 KB of conventional memory. Once it is
-loaded, A2MIDI without a soundfont shows whether it works. To remove it or
-to change the soundfont, restart the PC.
+loaded, A2MIDI without a soundfont shows whether it works. To remove it,
+restart the PC.
+
+You can change the soundfont at any time, without a restart:
+
+  C:\A2\A2MIDI C:\A2\OTHER.SF2
+
+If the new file is missing or damaged, the old soundfont stays. If there
+isn't enough memory for the new one, SBEINIT plays the music until you load
+a soundfont again. Changing the soundfont has only been tested against a
+simulated card.
 
 These don't work: compressed soundfonts (SF3), and games that need the
 intelligent mode of the MPU-401, mostly older ones for the Roland MT-32.

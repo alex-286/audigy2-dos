@@ -33,7 +33,7 @@ _engine_header label byte
         db      'A2ENGIN1'
         dd      offset entry
         dd      offset DGROUP:stack_top
-        db      98 dup (0)
+        db      100 dup (0)
 
 ; In: EAX = MIDI byte or another event. All segments are flat, the direction flag is clear.
 entry   proc    far

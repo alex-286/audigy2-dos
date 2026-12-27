@@ -58,7 +58,7 @@ RESIDENT segment para public use16 'RESIDENT'
         public  _catch_data
 _catch_data label byte
 ifdef DRIVER
-signature   db  'A2MIDI10'
+signature   db  'A2MIDI11'
 else
 signature   db  'MIDCATC9'
 endif
@@ -166,6 +166,9 @@ link_gdt    dd  5 * 2 dup (0)
 link_idt    dd  FAULTS * 2 dup (0)
 link_sb_last dd 0               ; pm_writes at the last access to the Sound Blaster
 link_sb_pause dd 0              ; and its largest difference
+link_handle dw  0               ; the block of extended memory, for the next soundfont
+link_later  dw  0               ; 1 if an engine has already run
+link_foreign dd 2 dup (0)       ; the voices of SBEINIT that it knew
 
 game_flags  dd  0               ; flags of the game at the NMI
 game_stack  dd  7 dup (0)
@@ -327,7 +330,7 @@ dos_call:
         cmp     cs:busy, 0
         jne     int21_done
 ifdef DRIVER
-        cmp     cs:link_ready, 1        ; no engine, SBEINIT plays the music
+        cmp     cs:link_ready, 1        ; no engine, for example while a soundfont is loaded
         jne     int21_done
 endif
         mov     cs:busy, 1

@@ -35,6 +35,7 @@ class Card(mv.VoiceCard):
         self.fading, self.changes, self.accesses = {}, [], 0
         self.access_time = 0                        # in samples
         self.restless = False                       # voices go on after a stop
+        self.stops = 0                              # so many stops have no effect
 
     def volume(self, voice):
         if voice in self.fading:
@@ -56,6 +57,9 @@ class Card(mv.VoiceCard):
         reg, voice = self.ports[0] >> 16, self.ports[0] & 0x3F
         assert offset == 0 or reg in self.shared or 16 <= voice < 62, "a voice of SBEINIT"
         if self.restless and offset == 4 and reg in (0, 1) and value == 0:
+            return
+        if self.stops and offset == 4 and reg == 0 and value == 0 and self.voices[voice][0]:
+            self.stops -= 1
             return
         if offset == 4 and reg == 0x12 and value & 0x8080 == 0x8080:
             self.fading[voice] = self.time, value & 0x7F, self.volume(voice)
@@ -139,7 +143,8 @@ class DriverDos(mv.VoiceDos):
     """DOS with EMM386. The MIDI port leads to the engine."""
 
     def __init__(self, path, arguments="", card=None, files=None, emm=True, previous=None,
-                 trap_works=True, **options):
+                 trap_works=True, full=False, fails=False, **options):
+        self.full, self.fails = full, fails
         self.emm, self.previous, self.trap_works = emm, previous, trap_works
         self.kept, self.freed, self.sent, self.engine = None, [], [], None
         self.silenced = 0
@@ -148,7 +153,8 @@ class DriverDos(mv.VoiceDos):
             for v in (0x21, 0x10, 0x16, 0x2F, 0x33, 0x23, *range(8, 16), *range(0x70, 0x78)):
                 self.vectors[v] = mc.OLD_INT21
         else:
-            self.engine = previous.engine
+            self.engine, self.segment, self.table = (previous.engine, previous.segment,
+                                                     previous.table)
         files = {"C:\\TEST.EXE": open(path, "rb").read(), **(files or {})}
         super().__init__(path, arguments, card or Card(), files, **options)
 
@@ -157,7 +163,8 @@ class DriverDos(mv.VoiceDos):
         ax = self.reg(UC_X86_REG_AX)
         if self.previous:
             old, self.previous = self.previous, None
-            self.uc.mem_write(old.segment * 16, bytes(old.uc.mem_read(old.segment * 16, 0x2000)))
+            self.uc.mem_write(old.segment * 16, bytes(old.uc.mem_read(old.segment * 16, 0x2100)))
+            self.blocks = old.blocks
         if number == 0x21 and ax >> 8 == 0x35:
             segment, offset = self.vectors.get(ax & 0xFF, (0, 0))
             w(UC_X86_REG_ES, segment)
@@ -186,7 +193,11 @@ class DriverDos(mv.VoiceDos):
     def xms_call(self, function, dx):
         if function == 0x0A:        # the pages may still be mapped to 0 before
             assert all(e == SILENT << 1 | i for i, e in enumerate(self.cards[0].page_table))
+            self.engine = None
         super().xms_call(function, dx)
+        if function == 0x09 and self.full:
+            self.blocks.clear()
+            self.uc.reg_write(UC_X86_REG_AX, 0)
 
     def flags(self):
         """Where the flags of the resident part are, and the flags: ready, both, silence."""
@@ -195,17 +206,21 @@ class DriverDos(mv.VoiceDos):
 
     def port_out(self, port, size, value, user):
         if port == 0x330:
-            assert size == 1 and self.kept is None
+            assert size == 1 and self.kept is None and self.flags()[1][0] == 1
             self.sent.append(value & 0xFF)
             if self.trap_works:
                 self.engine = self.engine or Engine(self.cards[0])
                 self.engine.event(value & 0xFF)
-        elif port == 0x331:                         # only used by end_notes in catch.asm
+        elif port == 0x331:                         # only used like end_notes in catch.asm
             at, (ready, _, silence) = self.flags()
             assert (size, value & 0xFF, ready, silence) == (1, 0xFF, 1, 1)
             self.uc.mem_write(at + 4, bytes(2))
             self.silenced += 1
-            self.engine.event(0x100)
+            if self.fails:                          # an exception in the engine
+                self.uc.mem_write(at, bytes(2))
+                self.uc.mem_write(at + 16, struct.pack("<H", 14))
+            else:
+                self.engine.event(0x100)
         else:
             super().port_out(port, size, value, user)
 
@@ -298,9 +313,17 @@ def test_large_soundfont():
     assert card.samples(address - 61, 200) == sample[0][:200]
 
 
+@functools.lru_cache(None)
+def link_offset():
+    """Where struct engine_link is in the resident part, which is the start of the program."""
+    exe = open(sys.argv[1], "rb").read()
+    start = struct.unpack_from("<H", exe, 8)[0] * 16
+    return exe.index(struct.pack("<H2I", 0xFFFF, 0, 0), start) - 16 - start
+
+
 def link(dos):
     memory = bytes(dos.uc.mem_read(dos.segment * 16, 0x1000))
-    at = memory.index(struct.pack("<H2I", 0xFFFF, 0, 0)) - 16
+    at = link_offset()
     names = "ready both silence busy calls refused fault i0 i1 i2 i3 base entry sel stack".split()
     return at, dict(zip(names, struct.unpack_from("<4H2IH4I2IHI", memory, at)))
 
@@ -386,8 +409,8 @@ def test_summary():
 def test_other_version():
     """A resident driver of another version is recognized, and nothing is changed."""
     dos = load()
-    at = dos.segment * 16 + bytes(dos.uc.mem_read(dos.segment * 16, 0x1000)).index(b"A2MIDI10")
-    dos.uc.mem_write(at, b"A2MIDI05")
+    at = dos.segment * 16 + bytes(dos.uc.mem_read(dos.segment * 16, 0x1000)).index(b"A2MIDI11")
+    dos.uc.mem_write(at, b"A2MIDI10")
     for arguments in ("", "/STATUS", "GM.SF2"):
         second = load(arguments, dos.cards[0], previous=dos)
         assert second.code == 1 and second.kept is None and "another version" in second.text
@@ -402,20 +425,235 @@ def test_status():
     assert "12 bytes, 3 notes, 1 without a sound" in second.text, second.text
     assert "2 started, 2 at the same time\r" in second.text, second.text
     assert "notes: 0, still" in second.text, second.text
-    again = load("GM.SF2", dos.cards[0], previous=dos)
-    assert again.code == 1 and "already loaded" in again.text
+    again = load("/BOTH", dos.cards[0], previous=dos)
+    assert again.code == 1 and "/BOTH needs a soundfont" in again.text
 
 
-def test_status_in_upper_memory():
+# --- Another soundfont ---------------------------------------------------------------
+
+OTHER = (mv.noise(9000, 77), 100, 8900, 44100, 60, 0, 1)
+SMALL = soundfont([("Other", 0, 0, [[(41, 0)]])], [("i", [[(54, 1), (53, 0)]])], [OTHER])
+BOTH_FILES = {"GM.SF2": FONT, "B.SF2": SMALL}
+
+
+def handle(dos):
+    at = link(dos)[0] + struct.calcsize("<4H2IH4I2IHI") + 12 + 5 * 8 + 20 * 8 + 8
+    return struct.unpack("<H", dos.uc.mem_read(dos.segment * 16 + at, 2))[0]
+
+
+def switch(dos, arguments="B.SF2", files=BOTH_FILES, **options):
+    return load(arguments, dos.cards[0], files, previous=dos, **options)
+
+
+def check_font(dos, sample, count):
+    """The soundfont is complete, and its first sound is played for a note."""
+    card, values, h = dos.cards[0], link(dos)[1], dos.engine.header()
+    assert values["ready"] == 1 and values["base"] == XMS and values["fault"] == 0xFFFF, values
+    assert values["entry"] == h["entry"] and values["stack"] == h["size"] and values["silence"] == 0
+    assert handle(dos) == 0x77 and list(dos.blocks) == [0x77] and dos.blocks[0x77][1] == 1
+    assert h["preset_count"] == count and card.samples(FIRST, len(sample)) == sample
+    mapped = [i for i, e in enumerate(card.page_table) if e != SILENT << 1 | i]
+    assert mapped == list(range(4096, 4096 + h["page_count"]))
+    before = len(card.starts)
+    dos.engine.send(0x90, 72, 100)
+    assert len(card.starts) == before + 1
+    assert card.starts[-1][1][8] & 0xFFFFFF == FIRST + 61
+
+
+def test_switch():
+    """Also while notes are playing, and as often as you like."""
+    dos = first = load()
+    vectors = dict(dos.vectors)
+    for number in range(4):
+        card = dos.cards[0]
+        dos.engine.send(0x90, 60, 100, 0xB0, 64, 127, 0x90, 62, 100, 0x80, 62, 0, 0x91, 50, 90)
+        dos.engine.send(0x81, 50, 0)
+        assert len(card.running) >= 3
+        other = number % 2 == 0
+        dos = switch(dos, "B.SF2" if other else "GM.SF2")
+        assert dos.code == 0 and "ready with the new soundfont" in dos.text, dos.text
+        assert "Warning" not in dos.text and not dos.open
+        assert dos.silenced == 1 and dos.sent == [0xFE] and dos.engine.header()["bytes"] == 1
+        assert dos.kept is None and not dos.freed       # DOS frees the program, as usual
+        assert dos.vectors == vectors and dos.segment == first.segment
+        assert not card.running
+        check_font(dos, (OTHER if other else PIANO)[0], 1 if other else 5)
+    text = switch(dos, "").text
+    assert "is ready for General MIDI" in text and "Notes so far: 1," in text, text
+
+
+def test_switch_keeps_code():
+    """Only the data changes in the resident part, and its tables are those of a first call."""
+    dos = load("B.SF2", files=BOTH_FILES)
+    later = switch(load())
+    memory = [bytearray(d.uc.mem_read(d.segment * 16, dos.kept * 16 - 0x100))
+              for d in (dos, later)]
+    at = link(dos)[0]
+    assert at == link(later)[0]
+    end = at + struct.calcsize("<4H2IH4I2IHI") + 12 + 5 * 8 + 20 * 8 + 10
+    assert memory[0][at:end] == memory[1][at:end]
+    assert memory[0][end:end + 10] == bytes(10)     # the voices of SBEINIT
+    assert memory[1][end:end + 10] == struct.pack("<H2I", 1, 0x300, 0)
+    assert memory[0][end + 10:end + 0x800] == memory[1][end + 10:end + 0x800]
+
+
+def test_switch_with_options():
+    dos = load()
+    assert link(dos)[1]["both"] == 0
+    dos = switch(dos, "B.SF2 /BOTH /TEST")
+    assert dos.code == 0 and link(dos)[1]["both"] == 1 and len(dos.sent) > 50
+    dos = switch(dos, "GM.SF2 /STATUS")
+    assert link(dos)[1]["both"] == 0 and "engine at 01500400, ready" in dos.text, dos.text
+
+
+def test_switch_voices():
+    """Voices of SBEINIT stay untouched, also those that are only known from before."""
+    dos = load()
+    card = dos.cards[0]
+    dos.engine.send(0x90, 60, 100, 61, 100)
+    take(card, 17)
+    dos.engine.send(0xE0, 0, 9)
+    assert dos.engine.header()["foreign0"] == 0x20300
+    take(card, 17, running=False)
+    dos = switch(dos)
+    assert dos.code == 0, dos.text
+    for key in range(30, 120):
+        dos.engine.send(0x90, key, 100)
+    h = dos.engine.header()
+    assert h["foreign0"] == h["first0"] == 0x20300 and h["foreign1"] == 0, h
+    assert len(card.running) == 45 and h["lost"] == 0
+    dos = switch(switch(dos, full=True))            # also after a call that didn't work
+    assert dos.code == 0 and dos.engine.header()["foreign0"] == 0x20300
+    dos = load()                                    # taken after the last MIDI byte
+    dos.engine.send(0x90, 60, 100, 61, 100)
+    take(dos.cards[0], 17, running=False)
+    dos = switch(dos)
+    assert dos.code == 0 and dos.engine.header()["foreign0"] == 0x20300, dos.engine.header()
+    card = Card()                                   # with interrupts for its voices
+    card.shared.update({0x58: 1 << 20, 0x59: 0, 0x66: 0, 0x67: 1 << 8})
+    h = switch(load(card=card)).engine.header()
+    assert h["foreign0"] == 0x00100300 and h["foreign1"] == 1 << 8, h
+
+
+def test_switch_in_upper_memory():
     """The BIOS copies from physical addresses, so a further call can't run there either."""
     class HighDos(LaterDos):
         PSP = 0xB000
     dos = load()
     dos.engine.send(0x90, 60, 100)
-    for arguments in ("", "/STATUS", "/TEST"):
-        later = HighDos(sys.argv[1], arguments, dos.cards[0], FILES, previous=dos)
+    for arguments in ("B.SF2", "", "/STATUS", "/TEST"):
+        later = HighDos(sys.argv[1], arguments, dos.cards[0], BOTH_FILES, previous=dos)
         assert later.code == 1 and "Load it without LH" in later.text, later.text
-        assert not later.sent and len(later.cards[0].running) == 1
+        assert not later.silenced and not later.sent and len(later.cards[0].running) == 1
+    check_font(later, PIANO[0], 5)
+
+
+def test_switch_waits_for_voices():
+    """The chip can show voices as running shortly after a stop."""
+    dos = load()
+    card = dos.cards[0]
+    dos.engine.send(0x90, 60, 100, 61, 100, 62, 100)
+    card.stops = 7
+    dos = switch(dos)
+    assert dos.code == 0 and card.stops == 0, dos.text
+    check_font(dos, OTHER[0], 1)
+    assert dos.engine.header()["foreign0"] == 0x300     # and they aren't lost
+    dos = load()
+    card = dos.cards[0]
+    dos.engine.send(0x90, 60, 100)
+    card.restless = True                            # never stops: nothing is changed
+    later = switch(dos)
+    assert later.code == 1 and "doesn't stop playing" in later.text, later.text
+    assert "still uses the old soundfont" in later.text
+    card.restless = False
+    check_font(later, PIANO[0], 5)
+    card.restless = True                            # an engine that has failed stays off
+    later = switch(later, fails=True)
+    assert later.code == 1 and "doesn't stop playing" in later.text, later.text
+    assert "stopped after an error" in later.text and link(later)[1]["ready"] == 0
+    card.restless = False
+    later = switch(later)
+    assert later.code == 0 and later.silenced == 0, later.text
+    check_font(later, OTHER[0], 1)
+
+
+def test_switch_problems():
+    damaged = soundfont([("X", 0, 0, [[(41, 0)]])], [("i", [[(53, 9)]])], [SAMPLE])
+    for files, message in (({}, "can't open the file"), ({"B.SF2": SMALL[:-60]}, "incomplete"),
+                           ({"B.SF2": damaged}, "damaged")):
+        dos = load()
+        dos.engine.send(0x90, 60, 100)
+        later = switch(dos, files=files)
+        assert later.code == 1 and message in later.text, later.text
+        assert later.silenced == 0 and len(later.cards[0].running) == 1     # it still plays
+        check_font(later, PIANO[0], 5)
+    dos = load()
+    dos = switch(dos, full=True)
+    assert dos.code == 1 and "not enough extended memory" in dos.text, dos.text
+    assert "No soundfont is loaded, and SBEINIT plays" in dos.text, dos.text
+    assert "still uses" not in dos.text
+    for _ in range(2):
+        values = link(dos)[1]
+        assert (values["ready"], values["base"], handle(dos)) == (0, 0, 0) and not dos.blocks
+        assert all(e == SILENT << 1 | i for i, e in enumerate(dos.cards[0].page_table))
+        text = switch(dos, "").text
+        assert "No soundfont is loaded, and SBEINIT plays" in text and "Notes" not in text, text
+        text = switch(dos, "/STATUS").text
+        assert "OFF" in text and "Engine: no soundfont" in text, text
+        dos = switch(dos, full=True)                # again, now there is no old one
+        assert dos.code == 1
+    dos = switch(dos)
+    assert dos.code == 0 and dos.silenced == 0, dos.text
+    check_font(dos, OTHER[0], 1)
+
+
+def test_switch_after_error():
+    """Another soundfont also helps after an exception, or if loading was aborted."""
+    dos = load()
+    dos.engine.send(0x90, 60, 100)
+    at = dos.segment * 16 + link(dos)[0]
+    dos.uc.mem_write(at, bytes(2))
+    dos.uc.mem_write(at + 16, struct.pack("<H", 13))
+    assert "stopped after an error" in switch(dos, "").text
+    dos = switch(dos)
+    assert dos.code == 0 and dos.silenced == 0, dos.text
+    check_font(dos, OTHER[0], 1)
+    dos = load()
+    card = dos.cards[0]
+    card.page_table = [SILENT << 1 | i for i in range(8192)]
+    card.pool[0:8] = bytes(8)
+    dos.uc.mem_write(dos.segment * 16 + link(dos)[0], bytes(2))
+    dos = switch(dos)
+    assert dos.code == 0, dos.text
+    check_font(dos, OTHER[0], 1)
+
+
+def test_switch_after_damage():
+    """A game has overwritten the engine. The card must not go on using memory that is free."""
+    for ready, full in ((1, False), (0, True)):
+        dos = load()
+        card = dos.cards[0]
+        dos.engine.send(0x90, 60, 100, 61, 100)
+        card.pool[0:64] = bytes(64)
+        dos.uc.mem_write(dos.segment * 16 + link(dos)[0], struct.pack("<H", ready))
+        dos = switch(dos, full=full)
+        assert dos.silenced == 0 and not card.running, dos.text
+        if full:
+            assert dos.code == 1 and "No soundfont is loaded," in dos.text, dos.text
+            assert link(dos)[1]["ready"] == 0
+            dos = switch(dos)
+        assert dos.code == 0, dos.text
+        check_font(dos, OTHER[0], 1)
+    for key in range(30, 120):
+        dos.engine.send(0x90, key, 100)
+    assert len(card.running) == 46, len(card.running)               # no voice is lost
+    dos = load()                                    # only the number of pages is wrong
+    dos.engine.send(0x90, 60, 100)
+    struct.pack_into("<I", dos.cards[0].pool, 48, 0x0001FFFF)
+    assert dos.engine.header()["page_count"] == 0x0001FFFF
+    dos = switch(dos)
+    assert dos.code == 0 and dos.silenced == 0, dos.text
+    check_font(dos, OTHER[0], 1)
 
 
 def test_melody():
@@ -555,7 +793,7 @@ def test_many_games():
 
 
 def test_no_search_without_engine():
-    """It would only cost time, and nobody needs the result."""
+    """It would only cost time, for example at each DOS call while a soundfont is loaded."""
     r = Resident(load())
     mc.put_game(r)
     r.set(0, 0)

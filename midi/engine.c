@@ -222,13 +222,17 @@ static int is_in_samples(u16 number)
 
 /**
  * Looks which voices SBEINIT has prepared for itself. Called once, before the first note.
+ *
+ * An earlier engine has already cleared the interrupts of the voices that it has used. After
+ * that, the registers don't show any more that nobody has set them up, so only the first
+ * engine looks at them.
  */
 static void find_foreign_voices(void)
 {
     int half, high;
     u16 i;
 
-    for (half = 0; half < 2; half++)
+    for (half = 0; half < 2 && !engine_header.is_later; half++)
     {
         for (high = 0; high < 2; high++)
         {

@@ -198,6 +198,11 @@ class DriverDos(mv.VoiceDos):
             super().port_out(port, size, value, user)
 
 
+class LaterDos(DriverDos):
+    """A further call. The program isn't at the address of the resident part."""
+    PSP = 0x2000
+
+
 PIANO = (mv.noise(3000, 5), 500, 2900, 48000, 60, 0, 1)
 FONT = soundfont(
     [("Piano", 0, 0, [[(41, 0)]]),
@@ -216,7 +221,8 @@ FILES = {"GM.SF2": FONT}
 
 
 def load(arguments="GM.SF2", card=None, files=FILES, **options):
-    dos = DriverDos(sys.argv[1], arguments, card, files, **options)
+    kind = LaterDos if options.get("previous") else DriverDos
+    dos = kind(sys.argv[1], arguments, card, files, **options)
     lines = dos.text.replace("\r", "").split("\n")
     assert len(lines) <= 25 and max(map(len, lines)) < 80, dos.text
     return dos
@@ -386,6 +392,18 @@ def test_status():
     assert "notes: 0, still" in second.text, second.text
     again = load("GM.SF2", dos.cards[0], previous=dos)
     assert again.code == 1 and "already loaded" in again.text
+
+
+def test_status_in_upper_memory():
+    """The BIOS copies from physical addresses, so a further call can't run there either."""
+    class HighDos(LaterDos):
+        PSP = 0xB000
+    dos = load()
+    dos.engine.send(0x90, 60, 100)
+    for arguments in ("", "/STATUS", "/TEST"):
+        later = HighDos(sys.argv[1], arguments, dos.cards[0], FILES, previous=dos)
+        assert later.code == 1 and "Load it without LH" in later.text, later.text
+        assert not later.sent and len(later.cards[0].running) == 1
 
 
 def test_melody():

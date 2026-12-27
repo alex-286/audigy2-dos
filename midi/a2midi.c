@@ -685,13 +685,31 @@ int main(int argc, char **argv)
             name = argv[i];
         }
     }
-    if (resident)
+    if (resident &&
+        _fmemcmp(resident->signature, SIGNATURE, sizeof(resident->signature)) != 0)
     {
-        if (_fmemcmp(resident->signature, SIGNATURE, sizeof(resident->signature)) != 0)
+        printf("Error: another version of A2MIDI is loaded. Restart the PC first.\n");
+        return 1;
+    }
+    if (!resident && !name)
+    {
+        if (test || status)
         {
-            printf("Error: another version of A2MIDI is loaded. Restart the PC first.\n");
+            printf("Error: the driver isn't loaded.\n");
             return 1;
         }
+        print_usage();
+        return 2;
+    }
+
+    /* Also for a further call: phys_read() and phys_write() need physical addresses. */
+    if (FP_SEG(&engine_link) >= 0xA000)
+    {
+        printf("Error: this doesn't work in upper memory. Load it without LH.\n");
+        return 1;
+    }
+    if (resident)
+    {
         if (name || both)
         {
             printf("Error: it is already loaded. Restart the PC to change something.\n");
@@ -716,16 +734,6 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    if (!name)
-    {
-        if (test || status)
-        {
-            printf("Error: the driver isn't loaded.\n");
-            return 1;
-        }
-        print_usage();
-        return 2;
-    }
     if (card_find(&card) != CARD_OK)
     {
         printf("Error: no usable Audigy 2 found.\n");
@@ -735,11 +743,6 @@ int main(int argc, char **argv)
     if (error)
     {
         printf("Error: %s.\n", error);
-        return 1;
-    }
-    if (FP_SEG(&engine_link) >= 0xA000)
-    {
-        printf("Error: this doesn't work in upper memory. Load it without LH.\n");
         return 1;
     }
     engine = open_engine(argv[0]);

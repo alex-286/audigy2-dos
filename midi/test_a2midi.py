@@ -142,6 +142,7 @@ class DriverDos(mv.VoiceDos):
                  trap_works=True, **options):
         self.emm, self.previous, self.trap_works = emm, previous, trap_works
         self.kept, self.freed, self.sent, self.engine = None, [], [], None
+        self.silenced = 0
         self.vectors = dict(previous.vectors) if previous else {2: mc.OLD_NMI}
         if not previous:
             for v in (0x21, 0x10, 0x16, 0x2F, 0x33, 0x23, *range(8, 16), *range(0x70, 0x78)):
@@ -187,6 +188,11 @@ class DriverDos(mv.VoiceDos):
             assert all(e == SILENT << 1 | i for i, e in enumerate(self.cards[0].page_table))
         super().xms_call(function, dx)
 
+    def flags(self):
+        """Where the flags of the resident part are, and the flags: ready, both, silence."""
+        at = self.segment * 16 + link(self)[0]
+        return at, struct.unpack("<3H", self.uc.mem_read(at, 6))
+
     def port_out(self, port, size, value, user):
         if port == 0x330:
             assert size == 1 and self.kept is None
@@ -194,6 +200,12 @@ class DriverDos(mv.VoiceDos):
             if self.trap_works:
                 self.engine = self.engine or Engine(self.cards[0])
                 self.engine.event(value & 0xFF)
+        elif port == 0x331:                         # only used by end_notes in catch.asm
+            at, (ready, _, silence) = self.flags()
+            assert (size, value & 0xFF, ready, silence) == (1, 0xFF, 1, 1)
+            self.uc.mem_write(at + 4, bytes(2))
+            self.silenced += 1
+            self.engine.event(0x100)
         else:
             super().port_out(port, size, value, user)
 
@@ -522,7 +534,6 @@ def test_many_games():
     dos = load()
     r = Resident(dos)
     r.uc.mem_write(mc.OLD_INT21[0] * 16 + mc.OLD_INT21[1], b"\xCF")
-    r.set(0, 0)                                     # no engine, so no access to the port
     for number in range(7):
         mc.put_game(r)
         # the tables of the next game are at another place
@@ -540,6 +551,19 @@ def test_many_games():
         assert mc.switch_target(r) == (0x1111, 8)
         r.uc.mem_write(0x45000, bytes(0x1000))
         r.uc.mem_write(0x46000, bytes(0x1000))
+    assert dos.silenced == 5 and dos.error is None, dos.error       # at each end of a game
+
+
+def test_no_search_without_engine():
+    """It would only cost time, and nobody needs the result."""
+    r = Resident(load())
+    mc.put_game(r)
+    r.set(0, 0)
+    r.dos_calls(8 * 8)
+    assert r.ready() == (0, 0)
+    r.set(0, 1)
+    r.dos_calls(8 * 8)
+    assert r.ready() == (1, 1)
 
 
 # --- Engine --------------------------------------------------------------------------

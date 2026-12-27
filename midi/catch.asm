@@ -326,6 +326,10 @@ dos_call:
         jnz     int21_done
         cmp     cs:busy, 0
         jne     int21_done
+ifdef DRIVER
+        cmp     cs:link_ready, 1        ; no engine, SBEINIT plays the music
+        jne     int21_done
+endif
         mov     cs:busy, 1
         mov     cs:saved_sp, sp
         mov     cs:saved_ss, ss

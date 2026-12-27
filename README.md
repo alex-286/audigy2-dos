@@ -203,7 +203,7 @@ are in `build` too.
 It needs Python 3 and `pip install unicorn`.
 
 In the main folder, `wmake release` packs both programs and
-[a2readme.txt](release/a2readme.txt) into `build/a2dos10.zip`, and `wmake clean` deletes the
+[a2readme.txt](release/a2readme.txt) into `build/a2dos11.zip`, and `wmake clean` deletes the
 `build` folder.
 
 ## How it works

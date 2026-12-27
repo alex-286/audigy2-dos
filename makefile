@@ -3,7 +3,7 @@
 # Set up the compiler first, for example with C:\WATCOM\owsetenv.bat, then:
 #   wmake          build the program
 #   wmake test     run it against a simulated card (needs Python and unicorn)
-#   wmake release  build all programs and pack them into build/a2dos10.zip (needs Python)
+#   wmake release  build all programs and pack them into build/a2dos11.zip (needs Python)
 #   wmake clean    delete the build folder
 
 !ifndef %WATCOM
@@ -43,7 +43,7 @@ release: $(EXE) .SYMBOLIC
 	cd midi
 	wmake -h
 	cd ..
-	python release/make_zip.py $(BUILD) $(BUILD)/a2dos10.zip
+	python release/make_zip.py $(BUILD) $(BUILD)/a2dos11.zip
 
 clean: .SYMBOLIC
 	rm -rf $(BUILD)
